@@ -135,7 +135,9 @@ $staleBridges = @(Get-Process -Name "pico-udp-midi-bridge" -ErrorAction Silently
 if ($staleBridges.Count -gt 0) {
     Write-Host "Stopping stale bridge process(es)"
     foreach ($proc in $staleBridges) {
-        & taskkill /PID $proc.Id 2>$null | Out-Null
+        # via cmd so taskkill stderr can't trip $ErrorActionPreference=Stop
+        # (a console bridge that refuses the graceful close must fall through to the force kill below)
+        & cmd /c "taskkill /PID $($proc.Id) >nul 2>&1"
     }
     $deadline = (Get-Date).AddSeconds(6)
     while ((Get-Date) -lt $deadline) {
