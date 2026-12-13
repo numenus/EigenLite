@@ -101,8 +101,13 @@ State: `receiver-state.json` beside the script, rewritten at least every 5s (sta
 `udp.packets` / `udp.last_packet` (from bridge), `out.open|sent|dropped|lost|opens|last_error`,
 `sink.open|received|opens`. Tests: `python3 tools/test_udp_midi_receiver.py` (fake winmm, runs anywhere).
 
-Restart receiver only (bridge keeps the Pico): stop the python holding UDP 5005 and its window, then run the
-receiver line from `pico-native.ps1`. Never kill the exe on UDP 5006 for this.
+Same file also has `flows` (one per direction: `name`, `ok`, `count`, `last`, `dropped`, `note`): generic shape any
+dashboard reads. Patchbay shows it on the receiver's card as talking / quiet / not healthy (switchboard
+`docs/patchbay.md`, "Talking, not only open").
+
+Reload receiver only (bridge keeps the Pico): `tools/pico-receiver-reload.ps1 -Go` (dry run without `-Go`). Stops
+the python on UDP 5005 after checking it is the receiver; the window's loop restarts it in ~2s. Validated
+2026-12-13. Never kill the exe on UDP 5006 for this.
 
 ## Validation log
 
