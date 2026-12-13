@@ -89,6 +89,20 @@ the invoking window (Ctrl+C to stop).
 | device found, no data / iso errors | switch WinUSB -> libusbK in Zadig |
 | firmware never loads from cold plug | pre-load PID lacks WinUSB driver; or fall back to `pico_loader.py` then rerun |
 | notes work, LEDs don't | receiver started without `--forward-host/--forward-port` (check `-SkipLedForward` not set) |
+| bridge up, no MIDI, receiver prints `midiOutShortMsg failed with code 6` | old receiver (before 2026-12-13): Windows dropped its handle, port still there. Redeploy `udp_midi_receiver.py`; restart receiver only, not the bridge |
+
+## Receiver health (2026-12-13)
+
+Receiver holds both ports by name. Failed send -> reopen + resend. Missing port -> retry every 1s. Sink reopened
+when output was lost or the MIDI port list changes. After a gap with dropped messages: all-notes-off, 16 channels.
+Launcher restarts python if it dies (exit 0 = Ctrl+C stops).
+
+State: `receiver-state.json` beside the script, rewritten at least every 5s (stale file = receiver gone):
+`udp.packets` / `udp.last_packet` (from bridge), `out.open|sent|dropped|lost|opens|last_error`,
+`sink.open|received|opens`. Tests: `python3 tools/test_udp_midi_receiver.py` (fake winmm, runs anywhere).
+
+Restart receiver only (bridge keeps the Pico): stop the python holding UDP 5005 and its window, then run the
+receiver line from `pico-native.ps1`. Never kill the exe on UDP 5006 for this.
 
 ## Validation log
 

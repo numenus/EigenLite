@@ -174,7 +174,11 @@ if (-not $SkipReceiver) {
         $command = "$command --sink-debug"
     }
     Write-Host "Starting UDP MIDI receiver for '$BitwigInputPort' on UDP $UdpPort"
-    Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoExit", "-Command", $command) | Out-Null
+    # The receiver opens its MIDI ports again by itself when Windows drops them (2026-12-13) and writes
+    # receiver-state.json beside itself. This loop only brings python back if it dies; exit 0 (Ctrl+C) ends it.
+    # Single quotes only: the string crosses a Windows command line.
+    $loop = "while (`$true) { $command; if (`$LASTEXITCODE -eq 0) { break }; Write-Host ('receiver exited (code ' + `$LASTEXITCODE + '); restarting in 2s'); Start-Sleep -Seconds 2 }"
+    Start-Process -FilePath "powershell.exe" -ArgumentList @("-NoExit", "-Command", $loop) | Out-Null
 }
 
 $bridgeLedPort = $LedPort
