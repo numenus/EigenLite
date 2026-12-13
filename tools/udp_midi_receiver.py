@@ -242,6 +242,7 @@ class Port:
         self.port_id = None
         self.opens = 0
         self.last_error = None     # {"what", "code", "at"}
+        self.why_closed = "not opened yet"     # one short reason while the port is not open
         self._next_try = 0.0
         self._said = None
 
@@ -270,11 +271,13 @@ class Port:
         if port_id is None:
             listed = ", ".join(n for _i, n in ports) or "none"
             self._say_once(f"waiting for MIDI {self.kind} {self.want!r}: not in the port list ({listed})")
+            self.why_closed = "not in the list of MIDI ports (is loopMIDI running?)"
             return False
         rc, token = self._open_port(port_id)
         if rc != 0 or token is None:
             self.last_error = {"what": "open", "code": rc, "at": time.time()}
             self._say_once(f"MIDI {self.kind} {name!r} would not open (code {rc}); trying again every {RETRY_SECONDS:g}s")
+            self.why_closed = f"would not open (Windows code {rc})"
             return False
         self.token, self.name, self.port_id = token, name, port_id
         self.opens += 1
@@ -498,7 +501,23 @@ class Receiver:
         return {"what": "pico udp-midi receiver", "state_version": 1, "pid": os.getpid(), "started": self.started,
                 "now": time.time(), "heartbeat_seconds": STATE_HEARTBEAT,
                 "udp": {"host": self.listen[0], "port": self.listen[1], "packets": self.packets, "last_packet": self.last_packet},
-                "out": self.out.state(), "sink": self.sink.state() if self.sink is not None else None}
+                "out": self.out.state(), "sink": self.sink.state() if self.sink is not None else None,
+                "flows": self.flows()}
+
+    def flows(self):
+        """The same facts in the shape any dashboard can read without knowing this program (the patchbay's
+        convention, switchboard docs/patchbay.md): one entry per direction, `ok` = the port is open, `last` = when
+        the last message went through (this box's clock), `dropped` = messages that did not."""
+        out = self.out
+        flows = [{"name": f"Pico to '{out.want}' (notes, breath, keys)", "ok": out.is_open, "count": out.sent,
+                  "last": out.last_sent, "dropped": out.dropped,
+                  "note": None if out.is_open else f"MIDI port {out.want!r} {out.why_closed}"}]
+        sink = self.sink
+        if sink is not None:
+            flows.append({"name": f"'{sink.want}' to the Pico (lights)", "ok": sink.is_open, "count": sink.received,
+                          "last": sink.last_received, "dropped": 0,
+                          "note": None if sink.is_open else f"MIDI port {sink.want!r} {sink.why_closed}"})
+        return flows
 
     def _write(self, state):
         tmp = self.state_file + ".tmp"

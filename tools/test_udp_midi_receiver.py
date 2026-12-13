@@ -167,6 +167,11 @@ class ReceiverTest(unittest.TestCase):
             self.assertEqual(s["udp"]["packets"], 1)
             self.assertEqual((s["out"]["open"], s["out"]["name"], s["out"]["sent"], s["out"]["dropped"]), (True, "Pico In", 1, 0))
             self.assertEqual((s["sink"]["open"], s["sink"]["name"]), (True, "Pico Out"))
+            # the same, in the shape a dashboard reads: one flow per direction
+            to_daw, to_pico = s["flows"]
+            self.assertEqual((to_daw["ok"], to_daw["count"], to_daw["dropped"], to_daw["note"]), (True, 1, 0, None))
+            self.assertIsNotNone(to_daw["last"])
+            self.assertEqual((to_pico["ok"], to_pico["count"], to_pico["last"]), (True, 0, None))
             # unchanged: not written again before the heartbeat, written again at it
             first = os.stat(path).st_mtime_ns
             written = s["now"]
@@ -177,6 +182,18 @@ class ReceiverTest(unittest.TestCase):
             rec.housekeeping()
             self.assertGreaterEqual(read(path)["now"], written)
             self.assertGreaterEqual(os.stat(path).st_mtime_ns, first)
+
+    def test_a_flow_whose_port_is_gone_says_so(self):
+        mm, clock, lines, out, snk, rec = make()
+        rec.housekeeping()
+        mm.dead.add(out.token)                  # the handle dies and the port leaves the list
+        mm.outs.remove("Pico In")
+        rec.handle(NOTE_ON)
+        to_daw, to_pico = rec.flows()
+        self.assertIs(to_daw["ok"], False)
+        self.assertIn("'Pico In'", to_daw["note"])
+        self.assertEqual(to_daw["dropped"], 1)
+        self.assertIs(to_pico["ok"], True)
 
     def test_a_packet_that_is_not_three_bytes_is_ignored(self):
         mm, clock, lines, out, snk, rec = make()
