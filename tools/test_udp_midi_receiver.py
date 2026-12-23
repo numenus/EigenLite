@@ -3,8 +3,11 @@
 
 import json
 import os
+import socket
 import tempfile
+import threading
 import unittest
+import unittest.mock
 
 import udp_midi_receiver as r
 
@@ -253,6 +256,28 @@ class MuteTest(unittest.TestCase):
         for said in (b"{", b"{}", b'{"mute": 1}', b'{"mute": true, "for": 0}', b'{"mute": true, "for": "x"}', b'{"mute": true, "for": true}', b"[true]", b"\xff{"):
             self.assertIsNone(self.rec.told(said, "127.0.0.1"), said)
         self.assertFalse(self.rec.mute.on)
+
+    def test_the_running_program_answers_from_the_port_that_was_asked(self):
+        """the host knows the receiver by that port; with an answer from another one it said "does not answer" (2026-12-23)"""
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
+        mm = FakeMM()
+        argv = ["x", "--listen-host", "127.0.0.1", "--port", str(port), "--out", "Pico In", "--state-file", ""]
+        with unittest.mock.patch.object(r, "WinMM", lambda: mm), unittest.mock.patch.object(r.sys, "argv", argv), \
+                unittest.mock.patch.object(r, "say", lambda text: None), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as me:
+            threading.Thread(target=r.main, daemon=True).start()
+            me.settimeout(0.2)
+            for _ in range(25):
+                me.sendto(b'{"mute": true}', ("127.0.0.1", port))
+                try:
+                    data, who = me.recvfrom(1024)
+                    break
+                except OSError:
+                    continue
+            me.sendto(NOTE_ON, ("127.0.0.1", port))
+            me.sendto(b'{"mute": false}', ("127.0.0.1", port))
+            freed = json.loads(me.recvfrom(1024)[0])
+        self.assertEqual((who, json.loads(data)["muted"], freed["muted"], mm.wire), (("127.0.0.1", port), True, False, []))
 
     def test_the_state_says_it(self):
         self.assertEqual((self.rec.state()["muted"], self.rec.flows()[0]["note"]), (False, None))

@@ -654,7 +654,6 @@ def main():
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind((args.listen_host, args.port))
     sock.settimeout(0.5)
-    answers = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)      # its own socket: an answer that finds nobody must not disturb the Pico's
 
     out = MidiOut(args.out, mm)
     sink = None
@@ -686,7 +685,7 @@ def main():
                 answer = receiver.told(data, addr[0])
                 if answer:
                     try:
-                        answers.sendto(answer, addr)
+                        sock.sendto(answer, addr)        # from the port that was asked: that is how the other side knows it
                     except OSError:
                         pass                   # who asked is gone
                 continue
@@ -699,7 +698,6 @@ def main():
         if sink is not None:
             sink.shutdown()
         sock.close()
-        answers.close()
         out.close()
 
 
