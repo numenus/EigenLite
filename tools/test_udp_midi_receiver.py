@@ -201,5 +201,65 @@ class ReceiverTest(unittest.TestCase):
         self.assertEqual((rec.packets, mm.wire), (0, []))
 
 
+class MuteTest(unittest.TestCase):
+    def setUp(self):
+        self.mm, self.clock, self.lines, self.out, self.sink, self.rec = make()
+        self.rec.housekeeping()
+
+    def play(self, *messages):
+        for m in messages:
+            self.rec.handle(bytes(m))
+        return self.new()
+
+    def new(self):
+        out, self.mm.wire = [tuple(w >> 8 * i & 255 for i in range(3)) for _, w in self.mm.wire], []
+        return out
+
+    def tell(self, host="127.0.0.1", **said):
+        answer = self.rec.told(json.dumps(said).encode(), host)
+        return answer and json.loads(answer)
+
+    def test_what_is_held_ends_and_the_port_stays_open(self):
+        self.play((0x90, 60, 100), (0x90, 64, 90), (0xA0, 60, 50), (0xB0, 2, 80), (0xB0, 22, 90), (0xB0, 74, 20), (0xB0, 21, 40), (0x80, 64, 0))
+        answer = self.tell(mute=True)
+        self.assertEqual(self.new(), [(0x80, 60, 0), (0xB0, 2, 0), (0xB0, 21, 0), (0xB0, 22, 64), (0xB0, 74, 64)])
+        self.assertEqual((answer["muted"], answer["out"], self.out.is_open, self.out.opens), (True, "Pico In", True, 1))
+        self.assertEqual(self.play((0x90, 67, 100), (0xB0, 2, 90), (0xA0, 67, 9), (0x80, 67, 0)), [])
+        self.assertEqual((self.rec.packets, self.rec.mute.dropped, self.out.dropped), (12, 4, 0))
+        self.tell(mute=True)                                                  # said again: nothing more to end
+        self.assertEqual(self.new(), [])
+
+    def test_it_is_heard_again_at_once_and_an_old_finger_stays_silent(self):
+        self.play((0x90, 60, 100))
+        self.tell(mute=True); self.new()
+        self.play((0x90, 62, 80))                                             # began while muted
+        self.assertFalse(self.tell(mute=False)["muted"])
+        self.assertEqual(self.play((0xA0, 60, 70), (0xA0, 62, 70)), [])       # both fingers still press: no note is theirs
+        self.assertEqual(self.play((0x90, 64, 99), (0xA0, 64, 7), (0xB0, 2, 5)), [(0x90, 64, 99), (0xA0, 64, 7), (0xB0, 2, 5)])
+        self.assertEqual(self.play((0x80, 62, 0), (0x90, 62, 50), (0xA0, 62, 3)), [(0x80, 62, 0), (0x90, 62, 50), (0xA0, 62, 3)])
+
+    def test_it_lapses_when_nobody_says_it_again(self):
+        self.tell(mute=True, **{"for": 5})
+        self.clock.t += 4; self.rec.housekeeping(); self.tell(mute=True, **{"for": 5})
+        self.clock.t += 4; self.rec.housekeeping()
+        self.assertTrue(self.rec.mute.on)
+        self.clock.t += 1.1; self.rec.housekeeping()
+        self.assertFalse(self.rec.mute.on)
+        self.assertEqual(self.play((0x90, 60, 100)), [(0x90, 60, 100)])
+        self.assertIn("nobody has said it again", self.lines[-1])
+
+    def test_only_this_machine_and_only_what_is_understood(self):
+        self.assertIsNone(self.tell(host="192.168.50.144", mute=True))
+        for said in (b"{", b"{}", b'{"mute": 1}', b'{"mute": true, "for": 0}', b'{"mute": true, "for": "x"}', b'{"mute": true, "for": true}', b"[true]", b"\xff{"):
+            self.assertIsNone(self.rec.told(said, "127.0.0.1"), said)
+        self.assertFalse(self.rec.mute.on)
+
+    def test_the_state_says_it(self):
+        self.assertEqual((self.rec.state()["muted"], self.rec.flows()[0]["note"]), (False, None))
+        self.tell(mute=True)
+        self.assertEqual((self.rec.state()["muted"], self.rec.flows()[0]["ok"]), (True, True))
+        self.assertIn("muted", self.rec.flows()[0]["note"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -39,6 +39,7 @@ RETRY_SECONDS = 1.0        # between tries to open a port that is not there or w
 WATCH_SECONDS = 2.0        # between looks at the list of MIDI ports
 STATE_SECONDS = 1.0        # the state file is written at most this often...
 STATE_HEARTBEAT = 5.0      # ...and at least this often, changed or not
+MUTE_SECONDS = 15.0         # a mute lasts so long unless it is said again
 ALL_NOTES_OFF = 123
 
 
@@ -444,12 +445,84 @@ class MidiInSink(Port):
                 "last_error": self.last_error}
 
 
+class Mute:
+    """The Pico stays connected and is not heard (JC, 2026-12-23: "a way to keep the pico ... ready to respond but not listening
+    when I specifically don't want it to be"). The MIDI port stays open, so Bitwig never loses the instrument. What it holds ends
+    first: held notes are released, their pressure and the breath go to 0, the ribbon and the tilt to their middle. What it plays
+    then is dropped. A mute is said again and again by who wants it (the Resonator host's page) and lapses when nobody
+    does: a program that has died cannot leave the instrument silent."""
+    RESTS = {2: 0, 21: 0, 22: 64, 74: 64}      # breath, ribbon, ribbon from where it was touched, tilt
+
+    def __init__(self, send, log=say, clock=time.monotonic):
+        self.send, self.log, self.clock = send, log, clock
+        self.until = None          # muted until then, or None
+        self.held = set()          # (channel, note) that began and have not ended
+        self.stands = {}           # (channel, controller) -> its last value that went out
+        self.unheard = set()       # (channel, note) that began while muted: their pressure is nobody's afterwards
+        self.dropped = 0           # messages kept back since the start
+
+    @property
+    def on(self):
+        return self.until is not None
+
+    def set(self, on, seconds=0.0):
+        if on:
+            if not self.on:
+                self.log("muted: the port stays open, nothing goes out")
+                self._let_go()
+            self.until = self.clock() + seconds
+        elif self.on:
+            self.until = None
+            self.log("no longer muted")
+
+    def lapse(self):
+        if self.on and self.clock() >= self.until:
+            self.until = None
+            self.log("no longer muted: nobody has said it again")
+
+    def _let_go(self):
+        for channel, note in sorted(self.held):
+            self.send(bytes((0x80 | channel, note, 0)))
+        self.unheard |= self.held              # a finger that stays on its key goes on pressing: that belongs to no note now
+        self.held.clear()
+        for (channel, number), value in sorted(self.stands.items()):
+            rest = self.RESTS.get(number, value)
+            if value != rest:
+                self.send(bytes((0xB0 | channel, number, rest)))
+                self.stands[channel, number] = rest
+
+    def passes(self, data):
+        """does this message go out? Keeps account of what is held either way"""
+        kind, channel, a, b = data[0] & 0xF0, data[0] & 0x0F, data[1], data[2]
+        begins, ends = kind == 0x90 and b > 0, kind == 0x80 or (kind == 0x90 and b == 0)
+        if self.on:
+            if begins:
+                self.unheard.add((channel, a))
+            elif ends:
+                self.unheard.discard((channel, a))
+            self.dropped += 1
+            return False
+        if begins:
+            self.held.add((channel, a))
+            self.unheard.discard((channel, a))
+        elif ends:
+            self.held.discard((channel, a))
+            self.unheard.discard((channel, a))
+        elif kind == 0xA0 and (channel, a) in self.unheard:
+            self.dropped += 1
+            return False
+        elif kind == 0xB0:
+            self.stands[channel, a] = b
+        return True
+
+
 class Receiver:
     """UDP in, MIDI out, the optional sink, the watch on the port list and the state file. One step() per UDP
     packet or timeout; nothing in it blocks."""
 
     def __init__(self, out, sink=None, mm=None, state_file=None, listen=("0.0.0.0", 5005), log=say, clock=time.monotonic):
         self.out = out
+        self.mute = Mute(out.send, log, clock)
         self.sink = sink
         self.mm = mm if mm is not None else out.mm
         self.state_file = state_file
@@ -473,9 +546,25 @@ class Receiver:
             return False
         self.packets += 1
         self.last_packet = time.time()
-        return self.out.send(data)
+        return self.mute.passes(data) and self.out.send(data)
+
+    def told(self, data, host):
+        """A program on this machine says {"mute": true, "for": 15} or {"mute": false}, on the port where the Pico's messages come
+        in (those are three bytes, this is JSON). Returns the answer, or None when it is not for us"""
+        if not data.startswith(b"{") or not host.startswith("127."):
+            return None
+        try:
+            said = json.loads(data.decode("utf-8"))
+        except ValueError:                     # also a broken text
+            return None
+        mute, seconds = said.get("mute"), said.get("for", MUTE_SECONDS)
+        if not isinstance(mute, bool) or type(seconds) not in (int, float) or not 0 < seconds <= 3600:
+            return None
+        self.mute.set(mute, seconds)
+        return json.dumps({"what": "pico udp-midi receiver", "muted": self.mute.on, "out": self.out.name}).encode("utf-8")
 
     def housekeeping(self):
+        self.mute.lapse()
         now = self.clock()
         if now >= self._next_watch:
             self._next_watch = now + WATCH_SECONDS
@@ -501,6 +590,7 @@ class Receiver:
         return {"what": "pico udp-midi receiver", "state_version": 1, "pid": os.getpid(), "started": self.started,
                 "now": time.time(), "heartbeat_seconds": STATE_HEARTBEAT,
                 "udp": {"host": self.listen[0], "port": self.listen[1], "packets": self.packets, "last_packet": self.last_packet},
+                "muted": self.mute.on, "kept_back": self.mute.dropped,
                 "out": self.out.state(), "sink": self.sink.state() if self.sink is not None else None,
                 "flows": self.flows()}
 
@@ -511,7 +601,8 @@ class Receiver:
         out = self.out
         flows = [{"name": f"Pico to '{out.want}' (notes, breath, keys)", "ok": out.is_open, "count": out.sent,
                   "last": out.last_sent, "dropped": out.dropped,
-                  "note": None if out.is_open else f"MIDI port {out.want!r} {out.why_closed}"}]
+                  "note": (("muted: nothing goes out until it is switched on again" if self.mute.on else None)
+                           if out.is_open else f"MIDI port {out.want!r} {out.why_closed}")}]
         sink = self.sink
         if sink is not None:
             flows.append({"name": f"'{sink.want}' to the Pico (lights)", "ok": sink.is_open, "count": sink.received,
@@ -563,6 +654,7 @@ def main():
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind((args.listen_host, args.port))
     sock.settimeout(0.5)
+    answers = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)      # its own socket: an answer that finds nobody must not disturb the Pico's
 
     out = MidiOut(args.out, mm)
     sink = None
@@ -585,10 +677,18 @@ def main():
         while True:
             receiver.housekeeping()
             try:
-                data, _addr = sock.recvfrom(64)
+                data, addr = sock.recvfrom(1024)
             except socket.timeout:
                 continue
+            except ConnectionResetError:       # Windows says so when an earlier answer found nobody
+                continue
             if len(data) != 3:
+                answer = receiver.told(data, addr[0])
+                if answer:
+                    try:
+                        answers.sendto(answer, addr)
+                    except OSError:
+                        pass                   # who asked is gone
                 continue
             if args.debug and should_print_midi(debug_filter, data[0], data[1], data[2]):
                 print(f"midi {data[0]:02X} {data[1]:02X} {data[2]:02X}")
@@ -599,6 +699,7 @@ def main():
         if sink is not None:
             sink.shutdown()
         sock.close()
+        answers.close()
         out.close()
 
 
